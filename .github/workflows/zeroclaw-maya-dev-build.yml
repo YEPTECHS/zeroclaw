@@ -85,8 +85,28 @@ jobs:
           manifest_hash=$(tar -xOf "$out/image.oci.tar" "$manifest_path" | sha256sum)
           test "sha256:${manifest_hash%% *}" = "$manifest_digest"
           config_digest=$(tar -xOf "$out/image.oci.tar" "$manifest_path" | jq -er .config.digest)
-          test "$(docker image inspect --format '{{.Id}}' "$tag")" = \
-            "$config_digest"
+          [[ "$config_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The archive is a linux/amd64 image.
+          tar -xOf "$out/image.oci.tar" "blobs/sha256/${config_digest#sha256:}" \
+            | jq -e '.os == "linux" and .architecture == "amd64"' > /dev/null
+          # The image loaded into Docker is the archive's image, compared digest-for-digest of the
+          # same type. With the containerd image store (Docker 29 runners) the loaded image is named
+          # by its manifest: .Descriptor.Digest (and .Id) is the manifest digest. With the classic
+          # store there is no descriptor and .Id is the config digest.
+          loaded_id=$(docker image inspect --format '{{.Id}}' "$tag")
+          loaded_descriptor=$(docker image inspect \
+            --format '{{with .Descriptor}}{{.Digest}}{{end}}' "$tag" 2>/dev/null || true)
+          echo "expected manifest digest (OCI archive): $manifest_digest"
+          echo "expected config digest   (OCI archive): $config_digest"
+          echo "loaded descriptor digest (docker):      ${loaded_descriptor:-<none: classic image store>}"
+          echo "loaded image id          (docker):      $loaded_id"
+          if [[ -n "$loaded_descriptor" ]]; then
+            echo "comparing manifest digests: expected=$manifest_digest actual=$loaded_descriptor"
+            test "$loaded_descriptor" = "$manifest_digest"
+          else
+            echo "comparing config digests: expected=$config_digest actual=$loaded_id"
+            test "$loaded_id" = "$config_digest"
+          fi
           docker run --rm --network none --entrypoint /bin/sh "$tag" -ec '
             test "$(id -u)" = 65534
             test "$PWD" = /zeroclaw-data
