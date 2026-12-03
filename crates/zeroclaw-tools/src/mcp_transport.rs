@@ -105,6 +105,16 @@ pub trait McpTransportConn: Send + Sync {
 // ── Stdio Transport ──────────────────────────────────────────────────────
 
 /// Stdio-based transport (spawn local process).
+/// YEPTECHS: names the running turn on an MCP tool call, so the tool server can tag what
+/// it spends (a picture's charge) and produces (a draft) with the turn that asked for it.
+/// No keyed turn, no header.
+fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match zeroclaw_spawn::turn::current() {
+        Some(key) => req.header(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER, key),
+        None => req,
+    }
+}
+
 pub struct StdioTransport {
     _child: Child,
     stdin: tokio::process::ChildStdin,
@@ -325,6 +335,7 @@ impl McpTransportConn for HttpTransport {
             req = req.header(key, value);
         }
         req = self.apply_session_header(req);
+        req = with_turn_key(req);
         if !has_accept {
             req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
         }
@@ -932,6 +943,7 @@ impl McpTransportConn for SseTransport {
             for (key, value) in &self.headers {
                 req = req.header(key, value);
             }
+            req = with_turn_key(req);
             if !has_accept {
                 req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
             }
@@ -1097,6 +1109,30 @@ pub fn create_transport(config: &McpServerConfig) -> Result<Box<dyn McpTransport
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn mcp_calls_name_the_turn_only_inside_a_keyed_turn() {
+        let build = || {
+            super::with_turn_key(reqwest::Client::new().post("http://localhost/mcp"))
+                .build()
+                .unwrap()
+        };
+        let tagged =
+            zeroclaw_spawn::turn::scope(Some("ek_turn_0001".to_string()), async { build() }).await;
+        assert_eq!(
+            tagged
+                .headers()
+                .get(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("ek_turn_0001")
+        );
+        assert!(
+            build()
+                .headers()
+                .get(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER)
+                .is_none()
+        );
+    }
     use super::*;
 
     #[test]

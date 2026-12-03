@@ -57,6 +57,64 @@ pub mod __private {
 /// of recomputing it.
 pub const TASK_EVENT_NAME: &str = "runtime.task.spawn";
 
+/// The execution key of the turn a task works for (YEPTECHS / YEPAI-1631).
+///
+/// The caller that opened a gateway turn may name it (`turn_key` on the WS `message`
+/// frame). Everything that turn spends is then tagged with the same key: each
+/// LiteLLM request carries it as spend-logs metadata and each MCP tool call as a
+/// header, so the platform can tie a charge back to the turn — and through the turn
+/// to the merchant's task — without matching on tokens or time.
+///
+/// Held in a task-local and carried across [`spawn!`], so streaming readers and tool
+/// sub-tasks spawned by the turn keep it. Absent outside a keyed turn (cron,
+/// heartbeat, an older caller): nothing is added then.
+pub mod turn {
+    use std::future::Future;
+
+    /// LiteLLM proxy header whose JSON object lands in `LiteLLM_SpendLogs.metadata.spend_logs_metadata`.
+    pub const LITELLM_SPEND_LOGS_METADATA_HEADER: &str = "x-litellm-spend-logs-metadata";
+    /// Header naming the turn on an MCP tool call.
+    pub const MCP_TURN_KEY_HEADER: &str = "x-yep-turn-key";
+    /// Key inside the spend-logs metadata object.
+    pub const SPEND_LOGS_METADATA_FIELD: &str = "yep_turn_key";
+
+    ::tokio::task_local! {
+        static TURN_KEY: String;
+    }
+
+    /// The key of the turn this task works for, if any.
+    #[must_use]
+    pub fn current() -> Option<String> {
+        TURN_KEY.try_with(Clone::clone).ok()
+    }
+
+    /// A caller-supplied key, if it is one: 8–80 chars of `[A-Za-z0-9_-]`. Anything else
+    /// is dropped rather than repaired, so it can be put in a header or JSON verbatim.
+    #[must_use]
+    pub fn sanitize(raw: &str) -> Option<String> {
+        let key = raw.trim();
+        let ok = (8..=80).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        ok.then(|| key.to_string())
+    }
+
+    /// The spend-logs metadata header value for `key` (already sanitized, so no escaping).
+    #[must_use]
+    pub fn spend_logs_metadata(key: &str) -> String {
+        format!("{{\"{SPEND_LOGS_METADATA_FIELD}\":\"{key}\"}}")
+    }
+
+    /// Run `fut` as part of the turn `key`; with `None`, run it untagged.
+    pub async fn scope<F: Future>(key: Option<String>, fut: F) -> F::Output {
+        match key {
+            Some(key) => TURN_KEY.scope(key, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 /// Spawn a future onto the current tokio runtime with attribution
 /// propagation and lifecycle telemetry. Drop-in replacement for
 /// `tokio::spawn` — same signature, same `JoinHandle<T>`, same panic
@@ -111,7 +169,9 @@ macro_rules! spawn {
         // the completion record inherits the same attribution context
         // the caller had at spawn time.
         let __zc_task_started_at = $crate::__private::tokio::time::Instant::now();
-        let __zc_task_future = async move {
+        // The spawning turn's key rides into the task (see `turn`).
+        let __zc_turn_key = $crate::turn::current();
+        let __zc_task_future = $crate::turn::scope(__zc_turn_key, async move {
             let __zc_task_output = { $body }.await;
             let __zc_task_elapsed_ms = __zc_task_started_at.elapsed().as_millis() as u64;
             $crate::__private::zeroclaw_log::record!(
@@ -129,7 +189,7 @@ macro_rules! spawn {
                 "task complete"
             );
             __zc_task_output
-        };
+        });
 
         #[allow(clippy::disallowed_methods)]
         let __zc_spawn_handle =
@@ -167,6 +227,52 @@ mod tests {
             }
             self.events.lock().unwrap().push(stack);
         }
+    }
+
+    #[tokio::test]
+    async fn turn_key_is_carried_into_spawned_tasks() {
+        let seen = crate::turn::scope(Some("ek_turn_0001".to_string()), async {
+            let direct = crate::turn::current();
+            let spawned = crate::spawn!(async {
+                // and one level further down
+                crate::spawn!(async { crate::turn::current() })
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            (direct, spawned)
+        })
+        .await;
+        assert_eq!(seen.0.as_deref(), Some("ek_turn_0001"));
+        assert_eq!(seen.1.as_deref(), Some("ek_turn_0001"));
+    }
+
+    #[tokio::test]
+    async fn no_turn_key_outside_a_keyed_turn() {
+        assert_eq!(crate::turn::current(), None);
+        let spawned = crate::spawn!(async { crate::turn::current() })
+            .await
+            .unwrap();
+        assert_eq!(spawned, None);
+        let untagged = crate::turn::scope(None, async { crate::turn::current() }).await;
+        assert_eq!(untagged, None);
+    }
+
+    #[test]
+    fn turn_key_sanitize_and_header_value() {
+        assert_eq!(
+            crate::turn::sanitize(" ek_ABC-123_x ").as_deref(),
+            Some("ek_ABC-123_x")
+        );
+        assert_eq!(crate::turn::sanitize("short"), None);
+        assert_eq!(crate::turn::sanitize("has space inside"), None);
+        assert_eq!(crate::turn::sanitize("quote\"injection\"x"), None);
+        assert_eq!(crate::turn::sanitize(&"a".repeat(81)), None);
+        assert_eq!(
+            crate::turn::spend_logs_metadata("ek_turn_0001"),
+            r#"{"yep_turn_key":"ek_turn_0001"}"#
+        );
     }
 
     #[tokio::test]
