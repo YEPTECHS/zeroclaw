@@ -113,6 +113,48 @@ pub mod turn {
     }
 }
 
+/// The tool call a task works for (YEPTECHS / YEPAI-1631, design rounds 7-9).
+///
+/// Set around each tool's execution with the same id the turn's `tool_call` /
+/// `tool_result` events carry, and sent on that tool's MCP requests, so the tool server
+/// can tie every write it makes — and its receipt for the call — to the call the
+/// platform saw start and return. Carried across [`spawn!`] like the turn key.
+pub mod tool_call {
+    use std::future::Future;
+
+    /// Header naming the tool call on an MCP request.
+    pub const MCP_TOOL_CALL_HEADER: &str = "x-yep-tool-call-id";
+
+    ::tokio::task_local! {
+        static TOOL_CALL_ID: Option<String>;
+    }
+
+    /// The id of the tool call this task works for, if any.
+    #[must_use]
+    pub fn current() -> Option<String> {
+        TOOL_CALL_ID.try_with(Clone::clone).ok().flatten()
+    }
+
+    /// A call id fit for a header: 1-120 chars of `[A-Za-z0-9_.:-]`; anything else is dropped.
+    #[must_use]
+    pub fn sanitize(raw: &str) -> Option<String> {
+        let id = raw.trim();
+        let ok = (1..=120).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+        ok.then(|| id.to_string())
+    }
+
+    /// Run `fut` as part of tool call `id`; with `None`, run it without one.
+    pub fn scope<F: Future>(
+        id: Option<String>,
+        fut: F,
+    ) -> ::tokio::task::futures::TaskLocalFuture<Option<String>, F> {
+        TOOL_CALL_ID.scope(id, fut)
+    }
+}
+
 /// Emit one lifecycle record at a runtime-selected level.
 ///
 /// `record!` needs the level as a literal identifier, so each supported level
@@ -220,21 +262,26 @@ macro_rules! spawn {
         // spawn time.
         let __zc_inherited_wake_depth = $crate::current_plugin_wake_depth();
         let __zc_task_started_at = $crate::__private::tokio::time::Instant::now();
-        // The spawning turn's key rides into the task too (YEPTECHS, see `turn`).
+        // The spawning turn's key and the tool call it works for ride into the task too
+        // (YEPTECHS, see `turn` and `tool_call`).
         let __zc_turn_key = $crate::turn::current();
+        let __zc_tool_call = $crate::tool_call::current();
         let __zc_task_future = $crate::turn::scope(
             __zc_turn_key,
-            $crate::scope_plugin_wake_depth(__zc_inherited_wake_depth, async move {
-                let __zc_task_output = { $body }.await;
-                $crate::record_task_complete(
-                    $crate::__private::tracing::Level::$level,
-                    __ZC_TASK_MODULE,
-                    __ZC_TASK_FILE,
-                    __ZC_TASK_LINE,
-                    __zc_task_started_at,
-                );
-                __zc_task_output
-            }),
+            $crate::tool_call::scope(
+                __zc_tool_call,
+                $crate::scope_plugin_wake_depth(__zc_inherited_wake_depth, async move {
+                    let __zc_task_output = { $body }.await;
+                    $crate::record_task_complete(
+                        $crate::__private::tracing::Level::$level,
+                        __ZC_TASK_MODULE,
+                        __ZC_TASK_FILE,
+                        __ZC_TASK_LINE,
+                        __zc_task_started_at,
+                    );
+                    __zc_task_output
+                }),
+            ),
         );
 
         #[expect(
@@ -464,6 +511,28 @@ mod tests {
         .await;
         assert_eq!(seen.0.as_deref(), Some("ek_turn_0001"));
         assert_eq!(seen.1.as_deref(), Some("ek_turn_0001"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_id_is_carried_into_spawned_tasks_and_sanitized() {
+        let seen = crate::tool_call::scope(Some("call_1".to_string()), async {
+            crate::spawn!(async {
+                crate::spawn!(async { crate::tool_call::current() })
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(seen.as_deref(), Some("call_1"));
+        assert_eq!(crate::tool_call::current(), None);
+        assert_eq!(
+            crate::tool_call::sanitize(" toolu_01:a.b-c ").as_deref(),
+            Some("toolu_01:a.b-c")
+        );
+        assert_eq!(crate::tool_call::sanitize("has space"), None);
+        assert_eq!(crate::tool_call::sanitize(&"a".repeat(121)), None);
     }
 
     #[tokio::test]
