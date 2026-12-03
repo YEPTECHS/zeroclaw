@@ -287,9 +287,13 @@ pub(crate) async fn execute_one_tool(
     }
 
     let context = ToolExecutionContext::new(cancellation_token.cloned());
-    let execute = context
-        .run(tool.execute_with_context(call_arguments.clone(), &context))
-        .instrument(tool_span.clone());
+    // YEPTECHS (YEPAI-1631): the tool runs as this call — the same id its ToolCall/ToolResult
+    // events carry — so its MCP requests name the call (see zeroclaw_spawn::tool_call).
+    let execute = zeroclaw_spawn::tool_call::scope(
+        zeroclaw_spawn::tool_call::sanitize(&event_call_id),
+        context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+    )
+    .instrument(tool_span.clone());
     let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
         scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
     } else {

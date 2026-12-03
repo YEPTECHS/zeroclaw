@@ -507,6 +507,24 @@ struct StdioState {
 }
 
 /// Stdio-based transport (spawn local process).
+/// YEPTECHS: names the running turn on an MCP tool call, so the tool server can tag what
+/// it spends (a picture's charge) and produces (a draft) with the turn that asked for it.
+/// No keyed turn, no header.
+fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match zeroclaw_spawn::turn::current() {
+        // Inside a keyed turn the tool call is named too (YEPAI-1631 r7-9): the server ties each
+        // write and its receipt to the call the platform saw start and return.
+        Some(key) => {
+            let req = req.header(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER, key);
+            match zeroclaw_spawn::tool_call::current() {
+                Some(id) => req.header(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER, id),
+                None => req,
+            }
+        }
+        None => req,
+    }
+}
+
 pub struct StdioTransport {
     config: McpServerConfig,
     state: Mutex<StdioState>,
@@ -1253,6 +1271,7 @@ impl SharedMcpTransportConn for HttpTransport {
 
         let epoch_guard = lifecycle.begin_write().await;
         req = self.apply_session_header(req);
+        req = with_turn_key(req);
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
         let resp = req
             .send()
@@ -2023,6 +2042,7 @@ impl SharedMcpTransportConn for SseTransport {
         for (key, value) in &self.headers {
             req = req.header(key, value);
         }
+        req = with_turn_key(req);
         if !has_accept {
             req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
         }
@@ -2168,6 +2188,59 @@ pub(crate) fn create_shared_transport(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn mcp_calls_name_the_tool_call_inside_a_keyed_turn_only() {
+        let build = || {
+            super::with_turn_key(reqwest::Client::new().post("http://localhost/mcp"))
+                .build()
+                .unwrap()
+        };
+        let keyed = zeroclaw_spawn::turn::scope(
+            Some("ek_turn_0001".to_string()),
+            zeroclaw_spawn::tool_call::scope(Some("call_7".to_string()), async { build() }),
+        )
+        .await;
+        assert_eq!(
+            keyed
+                .headers()
+                .get(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("call_7")
+        );
+        let unkeyed =
+            zeroclaw_spawn::tool_call::scope(Some("call_7".to_string()), async { build() }).await;
+        assert!(
+            unkeyed
+                .headers()
+                .get(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_name_the_turn_only_inside_a_keyed_turn() {
+        let build = || {
+            super::with_turn_key(reqwest::Client::new().post("http://localhost/mcp"))
+                .build()
+                .unwrap()
+        };
+        let tagged =
+            zeroclaw_spawn::turn::scope(Some("ek_turn_0001".to_string()), async { build() }).await;
+        assert_eq!(
+            tagged
+                .headers()
+                .get(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("ek_turn_0001")
+        );
+        assert!(
+            build()
+                .headers()
+                .get(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER)
+                .is_none()
+        );
+    }
     use super::*;
 
     struct TestTlsServer {

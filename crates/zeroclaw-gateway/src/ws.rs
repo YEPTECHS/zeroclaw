@@ -845,20 +845,24 @@ async fn handle_socket(
                                 return;
                             }
                         };
-                        let client_gone = process_chat_message(
-                            &state,
-                            &mut agent,
-                            &mut sender,
-                            &mut receiver,
-                            &mut approval_event_rx,
-                            &pending_approvals,
-                            &mut ping_interval,
-                            &ws_memory,
-                            &mut persisted_watermark,
-                            &content,
-                            &session_key,
-                            &session_id,
-                            auth_subject.as_deref(),
+                        let client_gone = zeroclaw_spawn::turn::scope(
+                            // YEPTECHS: the caller's key for this turn (see `turn_key_of`).
+                            turn_key_of(&parsed),
+                            process_chat_message(
+                                &state,
+                                &mut agent,
+                                &mut sender,
+                                &mut receiver,
+                                &mut approval_event_rx,
+                                &pending_approvals,
+                                &mut ping_interval,
+                                &ws_memory,
+                                &mut persisted_watermark,
+                                &content,
+                                &session_key,
+                                &session_id,
+                                auth_subject.as_deref(),
+                            ),
                         )
                         .await;
                         if client_gone {
@@ -1040,20 +1044,25 @@ async fn handle_socket(
                     }
                 };
 
-                let client_gone = process_chat_message(
-                    &state,
-                    &mut agent,
-                    &mut sender,
-                    &mut receiver,
-                    &mut approval_event_rx,
-                    &pending_approvals,
-                    &mut ping_interval,
-                    &ws_memory,
-                    &mut persisted_watermark,
-                    &content,
-                    &session_key,
-                    &session_id,
-                    auth_subject.as_deref(),
+                // YEPTECHS: the caller's key for this turn, carried on everything the turn
+                // spends (LiteLLM requests, MCP tool calls). Optional; a malformed key is dropped.
+                let client_gone = zeroclaw_spawn::turn::scope(
+                    turn_key_of(&parsed),
+                    process_chat_message(
+                        &state,
+                        &mut agent,
+                        &mut sender,
+                        &mut receiver,
+                        &mut approval_event_rx,
+                        &pending_approvals,
+                        &mut ping_interval,
+                        &ws_memory,
+                        &mut persisted_watermark,
+                        &content,
+                        &session_key,
+                        &session_id,
+                        auth_subject.as_deref(),
+                    ),
                 )
                 .await;
                 if client_gone {
@@ -1108,6 +1117,13 @@ async fn handle_socket(
 
         }
     }
+}
+
+/// The optional `turn_key` of a `message` frame (YEPTECHS), if well-formed.
+fn turn_key_of(frame: &serde_json::Value) -> Option<String> {
+    frame["turn_key"]
+        .as_str()
+        .and_then(zeroclaw_spawn::turn::sanitize)
 }
 
 fn resolve_session_cwd(
@@ -2580,6 +2596,19 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn turn_key_of_reads_a_well_formed_key_only() {
+        let ok =
+            serde_json::json!({"type": "message", "content": "hi", "turn_key": "ek_0123456789"});
+        assert_eq!(super::turn_key_of(&ok).as_deref(), Some("ek_0123456789"));
+        let none = serde_json::json!({"type": "message", "content": "hi"});
+        assert_eq!(super::turn_key_of(&none), None);
+        let bad = serde_json::json!({"type": "message", "content": "hi", "turn_key": "a b\"c"});
+        assert_eq!(super::turn_key_of(&bad), None);
+        let not_str = serde_json::json!({"type": "message", "content": "hi", "turn_key": 42});
+        assert_eq!(super::turn_key_of(&not_str), None);
+    }
     use super::*;
     use axum::{
         Json, Router,

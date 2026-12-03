@@ -282,6 +282,30 @@ pub(crate) fn apply_auth_to_request(
     credential: Option<&str>,
     provider: &str,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
+    apply_auth_only(with_turn_key(req), style, credential, provider)
+}
+
+/// YEPTECHS: tags the request with the running turn's key as LiteLLM spend-logs
+/// metadata, so the proxy's spend row (and the charge made from it) names the turn.
+/// Every LLM request of this provider passes through [`apply_auth_to_request`], and the
+/// Responses-wire provider (`openai::OpenAiResponsesModelProvider`) calls it on each of
+/// its own requests; with no keyed turn the request is unchanged.
+pub(crate) fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match zeroclaw_spawn::turn::current() {
+        Some(key) => req.header(
+            zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER,
+            zeroclaw_spawn::turn::spend_logs_metadata(&key),
+        ),
+        None => req,
+    }
+}
+
+fn apply_auth_only(
+    req: reqwest::RequestBuilder,
+    style: &AuthStyle,
+    credential: Option<&str>,
+    provider: &str,
+) -> anyhow::Result<reqwest::RequestBuilder> {
     let credential = match credential {
         Some(c) => c,
         None => return Ok(req),
@@ -5216,6 +5240,39 @@ impl ::zeroclaw_api::attribution::Attributable for OpenAiCompatibleModelProvider
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn llm_requests_carry_the_turn_key_as_spend_logs_metadata() {
+        let build = || {
+            apply_auth_to_request(
+                reqwest::Client::new().post("http://litellm.local/v1/chat/completions"),
+                &AuthStyle::Bearer,
+                Some("sk-test"),
+                "test",
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+        };
+        let tagged =
+            zeroclaw_spawn::turn::scope(Some("ek_turn_0001".to_string()), async { build() }).await;
+        assert_eq!(
+            tagged
+                .headers()
+                .get(zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"{"yep_turn_key":"ek_turn_0001"}"#)
+        );
+        assert!(tagged.headers().get("Authorization").is_some());
+
+        let untagged = build();
+        assert!(
+            untagged
+                .headers()
+                .get(zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER)
+                .is_none()
+        );
+    }
     use super::*;
 
     /// Empty / whitespace arguments must collapse to `"{}"` so OpenAI-style
