@@ -3195,6 +3195,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn llm_requests_carry_the_turn_key_on_the_responses_wire_too() {
+        // YEPTECHS (YEPAI-1631): the dev Maya runtime reaches LiteLLM as `custom:` with
+        // `wire_api = responses`. Its requests must name the running turn exactly like the
+        // chat-completions wire does, or the spend row's `spend_logs_metadata` stays null
+        // and the text charge can never be tied to its turn (dev acceptance 2026-12-03).
+        use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_config::schema::{CustomModelProviderConfig, ModelProviderConfig, WireApi};
+
+        let captured: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+
+        async fn capture(
+            State(captured): State<Arc<Mutex<Vec<HeaderMap>>>>,
+            headers: HeaderMap,
+        ) -> Json<serde_json::Value> {
+            captured
+                .lock()
+                .expect("captured headers mutex")
+                .push(headers);
+            Json(json!({
+                "id": "resp_ok",
+                "object": "response",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v1/responses", post(capture))
+            .with_state(Arc::clone(&captured));
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let cfg = CustomModelProviderConfig {
+            base: ModelProviderConfig {
+                uri: Some(format!("http://{addr}/v1")),
+                wire_api: Some(WireApi::Responses),
+                ..Default::default()
+            },
+        };
+        let provider = cfg
+            .create_provider(
+                "litellm",
+                Some("test-key"),
+                Some(&format!("http://{addr}/v1")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("openai responses provider should build");
+
+        let keyed = zeroclaw_spawn::turn::scope(
+            Some("ek_turn_resp_0001".to_string()),
+            provider.chat_with_system(None, "hello", "gpt-5", Some(0.7)),
+        )
+        .await;
+        let unkeyed = provider
+            .chat_with_system(None, "hello", "gpt-5", Some(0.7))
+            .await;
+        server.abort();
+        assert!(keyed.is_ok() && unkeyed.is_ok(), "{keyed:?} {unkeyed:?}");
+
+        let seen = captured.lock().expect("captured headers mutex").clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0]
+                .get(zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"{"yep_turn_key":"ek_turn_resp_0001"}"#)
+        );
+        assert!(
+            seen[1]
+                .get(zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER)
+                .is_none(),
+            "no keyed turn, no header"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_openai_chat_completions_never_carry_the_turn_key() {
+        // YEPTECHS (YEPAI-1631): the internal turn key is only for LiteLLM. The native
+        // OpenAI provider (chat completions to the vendor) must not send it, keyed turn or not.
+        use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+
+        async fn capture(
+            State(captured): State<Arc<Mutex<Vec<HeaderMap>>>>,
+            headers: HeaderMap,
+        ) -> Json<serde_json::Value> {
+            captured
+                .lock()
+                .expect("captured headers mutex")
+                .push(headers);
+            Json(json!({
+                "id": "chatcmpl_ok",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}],
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/chat/completions", post(capture))
+            .with_state(Arc::clone(&captured));
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let provider = crate::openai::OpenAiModelProvider::builder("openai")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("test-key"))
+            .build();
+        let keyed = zeroclaw_spawn::turn::scope(
+            Some("ek_turn_native_0001".to_string()),
+            provider.chat_with_system(None, "hello", "gpt-4o", Some(0.7)),
+        )
+        .await;
+        server.abort();
+        assert!(keyed.is_ok(), "{keyed:?}");
+
+        let seen = captured.lock().expect("captured headers mutex").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0]
+                .get(zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER)
+                .is_none(),
+            "a native OpenAI request must not carry the internal turn key"
+        );
+        assert!(
+            seen[0]
+                .get(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn responses_factory_forwards_extra_headers_to_responses_provider() {
         use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
         use serde_json::json;

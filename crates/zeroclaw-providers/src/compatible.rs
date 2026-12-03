@@ -287,9 +287,10 @@ pub(crate) fn apply_auth_to_request(
 
 /// YEPTECHS: tags the request with the running turn's key as LiteLLM spend-logs
 /// metadata, so the proxy's spend row (and the charge made from it) names the turn.
-/// Every LLM request of this provider passes through [`apply_auth_to_request`]; with
-/// no keyed turn the request is unchanged.
-fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+/// Every LLM request of this provider passes through [`apply_auth_to_request`], and the
+/// Responses-wire provider (`openai::OpenAiResponsesModelProvider`) calls it on each of
+/// its own requests; with no keyed turn the request is unchanged.
+pub(crate) fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match zeroclaw_spawn::turn::current() {
         Some(key) => req.header(
             zeroclaw_spawn::turn::LITELLM_SPEND_LOGS_METADATA_HEADER,
