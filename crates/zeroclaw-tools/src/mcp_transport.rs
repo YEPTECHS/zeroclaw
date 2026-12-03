@@ -512,7 +512,15 @@ struct StdioState {
 /// No keyed turn, no header.
 fn with_turn_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match zeroclaw_spawn::turn::current() {
-        Some(key) => req.header(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER, key),
+        // Inside a keyed turn the tool call is named too (YEPAI-1631 r7-9): the server ties each
+        // write and its receipt to the call the platform saw start and return.
+        Some(key) => {
+            let req = req.header(zeroclaw_spawn::turn::MCP_TURN_KEY_HEADER, key);
+            match zeroclaw_spawn::tool_call::current() {
+                Some(id) => req.header(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER, id),
+                None => req,
+            }
+        }
         None => req,
     }
 }
@@ -2180,6 +2188,35 @@ pub(crate) fn create_shared_transport(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn mcp_calls_name_the_tool_call_inside_a_keyed_turn_only() {
+        let build = || {
+            super::with_turn_key(reqwest::Client::new().post("http://localhost/mcp"))
+                .build()
+                .unwrap()
+        };
+        let keyed = zeroclaw_spawn::turn::scope(
+            Some("ek_turn_0001".to_string()),
+            zeroclaw_spawn::tool_call::scope(Some("call_7".to_string()), async { build() }),
+        )
+        .await;
+        assert_eq!(
+            keyed
+                .headers()
+                .get(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("call_7")
+        );
+        let unkeyed =
+            zeroclaw_spawn::tool_call::scope(Some("call_7".to_string()), async { build() }).await;
+        assert!(
+            unkeyed
+                .headers()
+                .get(zeroclaw_spawn::tool_call::MCP_TOOL_CALL_HEADER)
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn mcp_calls_name_the_turn_only_inside_a_keyed_turn() {

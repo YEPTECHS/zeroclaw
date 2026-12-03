@@ -37,5 +37,5 @@ jobs:
       - name: Turn-key tests in the crates that send it
         run: |
           cargo test --locked -p zeroclaw-providers --lib llm_requests_carry_the_turn_key
-          cargo test --locked -p zeroclaw-tools --lib mcp_calls_name_the_turn
+          cargo test --locked -p zeroclaw-tools --lib mcp_calls_name
           cargo test --locked -p zeroclaw-gateway --lib turn_key_of_reads
