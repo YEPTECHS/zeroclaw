@@ -1,0 +1,105 @@
+name: Build Maya dev ZeroClaw OCI artifact
+run-name: Maya dev ZeroClaw PR ${{ inputs.source_pr }} at ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_pr:
+        description: Reviewed same-repository ZeroClaw PR number
+        required: true
+        type: string
+      source_sha:
+        description: Full reviewed commit SHA (must still be the PR head)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  build:
+    if: github.repository == 'YEPTECHS/zeroclaw' && github.ref_name == 'master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SOURCE_PR: ${{ inputs.source_pr }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      # Upstream v0.8.7 is the source baseline of the current dev default.
+      BASE_SHA: 99bd353c756f4e64f381cfe9c3002ebff32f3055
+    steps:
+      - name: Verify the source PR and reviewed head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_PR" =~ ^[1-9][0-9]*$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$SOURCE_PR" \
+            --jq '[.head.repo.full_name,.head.sha,.base.repo.full_name,.base.ref] | @tsv' \
+            | awk -v repo="$GITHUB_REPOSITORY" -v sha="$SOURCE_SHA" '
+                $1 == repo && $2 == sha && $3 == repo && $4 == "yep/base-v0.8.7" { ok=1 }
+                END { if (!ok) { print "Reviewed PR/head or v0.8.7 base mismatch" > "/dev/stderr"; exit 1 } }
+              '
+
+      - name: Check out the exact reviewed commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check source baseline and record provenance
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse refs/remotes/origin/yep/base-v0.8.7)" = "$BASE_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          mkdir -p "$RUNNER_TEMP/maya-dev-oci"
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg commit "$SOURCE_SHA" \
+            --arg pr "$SOURCE_PR" --arg base "$BASE_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{repository:$repository,commit:$commit,pr:$pr,base:$base,run:$run,
+              attempt:$attempt,platform:"linux/amd64",dockerfile:"Dockerfile.debian"}' \
+            > "$RUNNER_TEMP/maya-dev-oci/source.json"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build OCI archive and smoke-test that image
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/maya-dev-oci"
+          tag="zeroclaw-maya-dev:$SOURCE_SHA"
+          opts=(--platform linux/amd64 --file Dockerfile.debian --tag "$tag"
+                --label "org.opencontainers.image.revision=$SOURCE_SHA"
+                --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+                --provenance=false --sbom=false)
+          docker buildx build "${opts[@]}" --metadata-file "$out/build-metadata.json" \
+            --output "type=oci,dest=$out/image.oci.tar" --load .
+          manifest_digest=$(tar -xOf "$out/image.oci.tar" index.json | jq -er '
+            .manifests | select(length == 1) | .[0]
+            | select(.mediaType == "application/vnd.oci.image.manifest.v1+json") | .digest
+          ')
+          [[ "$manifest_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          manifest_path="blobs/sha256/${manifest_digest#sha256:}"
+          manifest_hash=$(tar -xOf "$out/image.oci.tar" "$manifest_path" | sha256sum)
+          test "sha256:${manifest_hash%% *}" = "$manifest_digest"
+          config_digest=$(tar -xOf "$out/image.oci.tar" "$manifest_path" | jq -er .config.digest)
+          test "$(docker image inspect --format '{{.Id}}' "$tag")" = \
+            "$config_digest"
+          docker run --rm --network none --entrypoint /bin/sh "$tag" -ec '
+            test "$(id -u)" = 65534
+            test "$PWD" = /zeroclaw-data
+            zeroclaw --version | grep -E "(^|[^0-9])0\.8\.7([^0-9]|$)"
+          '
+          cd "$out"
+          printf '%s\n' "$manifest_digest" > image-digest.txt
+          sha256sum image.oci.tar image-digest.txt build-metadata.json source.json > SHA256SUMS
+
+      - name: Upload build-only artifact (no registry or cluster access)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: maya-dev-oci-${{ inputs.source_sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maya-dev-oci/
+          retention-days: 7
+          if-no-files-found: error
