@@ -25,8 +25,6 @@ jobs:
     env:
       SOURCE_PR: ${{ inputs.source_pr }}
       SOURCE_SHA: ${{ inputs.source_sha }}
-      # Upstream v0.8.7 is the source baseline of the current dev default.
-      BASE_SHA: 99bd353c756f4e64f381cfe9c3002ebff32f3055
     steps:
       - name: Verify the source PR and reviewed head
         env:
@@ -34,12 +32,25 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_PR" =~ ^[1-9][0-9]*$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$SOURCE_PR" \
-            --jq '[.head.repo.full_name,.head.sha,.base.repo.full_name,.base.ref] | @tsv' \
-            | awk -v repo="$GITHUB_REPOSITORY" -v sha="$SOURCE_SHA" '
-                $1 == repo && $2 == sha && $3 == repo && $4 == "yep/base-v0.8.7" { ok=1 }
-                END { if (!ok) { print "Reviewed PR/head or v0.8.7 base mismatch" > "/dev/stderr"; exit 1 } }
-              '
+          read -r head_repo head_sha base_repo base_ref < <(
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$SOURCE_PR" \
+              --jq '[.head.repo.full_name,.head.sha,.base.repo.full_name,.base.ref] | @tsv')
+          [[ "$head_repo" == "$GITHUB_REPOSITORY" && "$base_repo" == "$GITHUB_REPOSITORY" ]] \
+            || { echo "PR is not a same-repository PR" >&2; exit 1; }
+          [[ "$head_sha" == "$SOURCE_SHA" ]] \
+            || { echo "Reviewed head mismatch: PR head is $head_sha" >&2; exit 1; }
+          # Each accepted base branch is pinned to the exact upstream release commit and the
+          # version the built binary must report.
+          case "$base_ref" in
+            yep/base-v0.8.7) base_sha=99bd353c756f4e64f381cfe9c3002ebff32f3055; version=0.8.7 ;;
+            yep/base-v0.9.1) base_sha=3dfe4a2932fcca1ba14b29137ecfdab5639ba048; version=0.9.1 ;;
+            *) echo "Unsupported base branch: $base_ref" >&2; exit 1 ;;
+          esac
+          {
+            echo "BASE_REF=$base_ref"
+            echo "BASE_SHA=$base_sha"
+            echo "EXPECTED_VERSION=$version"
+          } >> "$GITHUB_ENV"
 
       - name: Check out the exact reviewed commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -52,13 +63,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(git rev-parse refs/remotes/origin/yep/base-v0.8.7)" = "$BASE_SHA"
+          test "$(git rev-parse "refs/remotes/origin/$BASE_REF")" = "$BASE_SHA"
           git merge-base --is-ancestor "$BASE_SHA" HEAD
           mkdir -p "$RUNNER_TEMP/maya-dev-oci"
           jq -n --arg repository "$GITHUB_REPOSITORY" --arg commit "$SOURCE_SHA" \
             --arg pr "$SOURCE_PR" --arg base "$BASE_SHA" --arg run "$GITHUB_RUN_ID" \
-            --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            '{repository:$repository,commit:$commit,pr:$pr,base:$base,run:$run,
+            --arg attempt "$GITHUB_RUN_ATTEMPT" --arg version "$EXPECTED_VERSION" \
+            '{repository:$repository,commit:$commit,pr:$pr,base:$base,version:$version,run:$run,
               attempt:$attempt,platform:"linux/amd64",dockerfile:"Dockerfile.debian"}' \
             > "$RUNNER_TEMP/maya-dev-oci/source.json"
 
@@ -107,10 +118,10 @@ jobs:
             echo "comparing config digests: expected=$config_digest actual=$loaded_id"
             test "$loaded_id" = "$config_digest"
           fi
-          docker run --rm --network none --entrypoint /bin/sh "$tag" -ec '
+          docker run --rm --network none -e EXPECTED_VERSION --entrypoint /bin/sh "$tag" -ec '
             test "$(id -u)" = 65534
             test "$PWD" = /zeroclaw-data
-            zeroclaw --version | grep -E "(^|[^0-9])0\.8\.7([^0-9]|$)"
+            zeroclaw --version | grep -F -w -- "$EXPECTED_VERSION"
           '
           cd "$out"
           printf '%s\n' "$manifest_digest" > image-digest.txt
