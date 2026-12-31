@@ -1081,28 +1081,38 @@ async fn handle_socket(
                                     .await;
                                 return;
                             }
-                            let client_gone = process_chat_message(
-                                &state,
-                                &mut agent,
-                                &mut sender,
-                                &mut receiver,
-                                &mut approval_event_rx,
-                                &pending_approvals,
-                                &pending_asks,
-                                ask_capable,
-                                &mut ping_interval,
-                                &ws_memory,
-                                &mut persisted_watermark,
-                                &mut title_settled,
-                                &content,
-                                &session_key,
-                                &session_id,
-                                auth_subject.as_deref(),
-                                &mut session_watch,
-                            )
-                            .await;
-                            if client_gone {
-                                return;
+                            // YEPTECHS: the caller's model for this turn (see `turn_model_of`).
+                            if let Err(refusal) = select_turn_model(&mut agent, &parsed) {
+                                let _ =
+                                    sender.send(Message::Text(refusal.to_string().into())).await;
+                            } else {
+                                // YEPTECHS: the caller's key for this turn (see `turn_key_of`).
+                                let client_gone = zeroclaw_spawn::turn::scope(
+                                    turn_key_of(&parsed),
+                                    process_chat_message(
+                                        &state,
+                                        &mut agent,
+                                        &mut sender,
+                                        &mut receiver,
+                                        &mut approval_event_rx,
+                                        &pending_approvals,
+                                        &pending_asks,
+                                        ask_capable,
+                                        &mut ping_interval,
+                                        &ws_memory,
+                                        &mut persisted_watermark,
+                                        &mut title_settled,
+                                        &content,
+                                        &session_key,
+                                        &session_id,
+                                        auth_subject.as_deref(),
+                                        &mut session_watch,
+                                    ),
+                                )
+                                .await;
+                                if client_gone {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1322,24 +1332,37 @@ async fn handle_socket(
                     continue;
                 }
 
-                let client_gone = process_chat_message(
-                    &state,
-                    &mut agent,
-                    &mut sender,
-                    &mut receiver,
-                    &mut approval_event_rx,
-                    &pending_approvals,
-                    &pending_asks,
-                    ask_capable,
-                    &mut ping_interval,
-                    &ws_memory,
-                    &mut persisted_watermark,
-                    &mut title_settled,
-                    &content,
-                    &session_key,
-                    &session_id,
-                    auth_subject.as_deref(),
-                    &mut session_watch,
+                // YEPTECHS: the caller's model for this turn (see `turn_model_of`).
+                if let Err(refusal) = select_turn_model(&mut agent, &parsed) {
+                    let _ = sender
+                        .send(Message::Text(refusal.to_string().into()))
+                        .await;
+                    continue;
+                }
+
+                // YEPTECHS: the caller's key for this turn, carried on everything the turn
+                // spends (LiteLLM requests, MCP tool calls). Optional; a malformed key is dropped.
+                let client_gone = zeroclaw_spawn::turn::scope(
+                    turn_key_of(&parsed),
+                    process_chat_message(
+                        &state,
+                        &mut agent,
+                        &mut sender,
+                        &mut receiver,
+                        &mut approval_event_rx,
+                        &pending_approvals,
+                        &pending_asks,
+                        ask_capable,
+                        &mut ping_interval,
+                        &ws_memory,
+                        &mut persisted_watermark,
+                        &mut title_settled,
+                        &content,
+                        &session_key,
+                        &session_id,
+                        auth_subject.as_deref(),
+                        &mut session_watch,
+                    ),
                 )
                 .await;
                 if client_gone {
@@ -1876,6 +1899,57 @@ fn needs_onboarding_ws_error(
         "message": crate::needs_quickstart_channel_reply(),
         "url": "/onboard",
     }))
+}
+
+/// The optional `turn_key` of a `message` frame (YEPTECHS), if well-formed.
+fn turn_key_of(frame: &serde_json::Value) -> Option<String> {
+    frame["turn_key"]
+        .as_str()
+        .and_then(zeroclaw_spawn::turn::sanitize)
+}
+
+/// The optional `model` of a `message` frame (YEPTECHS, YEPAI-1761): the model
+/// that serves this turn, on the agent's own provider. Absent or `null` is the
+/// configured model. Unlike a turn key a malformed one is an error, not dropped:
+/// the turn would otherwise run, and bill, on a model nobody chose.
+fn turn_model_of(frame: &serde_json::Value) -> Result<Option<String>, &'static str> {
+    const MAX_LEN: usize = 128;
+    match frame.get("model") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(model))
+            if !model.is_empty()
+                && model.len() <= MAX_LEN
+                && model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._:@-".contains(&b)) =>
+        {
+            Ok(Some(model.clone()))
+        }
+        Some(_) => Err("model must be a model id of at most 128 characters"),
+    }
+}
+
+/// Put the frame's model in place for the turn about to start, or the error
+/// frame that refuses the turn.
+fn select_turn_model(
+    agent: &mut zeroclaw_runtime::agent::Agent,
+    frame: &serde_json::Value,
+) -> Result<(), serde_json::Value> {
+    let refusal = |code: &str, message: String| serde_json::json!({"type": "error", "message": message, "code": code});
+    let model = turn_model_of(frame).map_err(|e| refusal("INVALID_MODEL", e.to_string()))?;
+    agent.select_turn_model(model.as_deref()).map_err(|e| {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"error": e.to_string(), "model": model})),
+            "Turn refused: its model could not be selected"
+        );
+        refusal(
+            "MODEL_SWITCH_FAILED",
+            "The selected model is unavailable; the message was not processed".to_string(),
+        )
+    })
 }
 
 pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
@@ -2848,6 +2922,41 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn turn_key_of_reads_a_well_formed_key_only() {
+        let ok =
+            serde_json::json!({"type": "message", "content": "hi", "turn_key": "ek_0123456789"});
+        assert_eq!(super::turn_key_of(&ok).as_deref(), Some("ek_0123456789"));
+        let none = serde_json::json!({"type": "message", "content": "hi"});
+        assert_eq!(super::turn_key_of(&none), None);
+        let bad = serde_json::json!({"type": "message", "content": "hi", "turn_key": "a b\"c"});
+        assert_eq!(super::turn_key_of(&bad), None);
+        let not_str = serde_json::json!({"type": "message", "content": "hi", "turn_key": 42});
+        assert_eq!(super::turn_key_of(&not_str), None);
+    }
+    #[test]
+    fn turn_model_of_refuses_a_malformed_model() {
+        let of = |model: serde_json::Value| {
+            super::turn_model_of(&serde_json::json!({"type": "message", "model": model}))
+        };
+        assert_eq!(
+            of("openai/gpt-6.2-sol".into()),
+            Ok(Some("openai/gpt-6.2-sol".to_string()))
+        );
+        assert_eq!(of(serde_json::Value::Null), Ok(None));
+        assert_eq!(super::turn_model_of(&serde_json::json!({})), Ok(None));
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("a b"),
+            serde_json::json!("a\n"),
+            serde_json::json!(42),
+            serde_json::json!("m".repeat(129)),
+        ] {
+            assert!(of(bad.clone()).is_err(), "accepted {bad}");
+        }
+    }
+
     use super::*;
     use axum::{
         Json, Router,
@@ -3287,6 +3396,177 @@ data: {\"type\":\"message_stop\"}\n\n",
         assert_ne!(
             error["message"], "provider completed without final text or tool calls",
             "stable diagnostic must not leak into the user-facing WebSocket frame"
+        );
+
+        gateway_server.abort();
+        mock_server.abort();
+    }
+
+    #[test]
+    fn turn_model_switches_within_one_socket_and_keeps_history() {
+        std::thread::Builder::new()
+            .name("ws-turn-model".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(turn_model_switches_within_one_socket_and_keeps_history_inner());
+            })
+            .expect("spawn turn-model thread")
+            .join()
+            .expect("turn-model thread must not panic");
+    }
+
+    /// YEPAI-1761: the wire dev uses (`custom`, Responses API). Judged by what
+    /// the provider endpoint received, not by what the gateway reports.
+    async fn turn_model_switches_within_one_socket_and_keeps_history_inner() {
+        let seen: Arc<parking_lot::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let capture = Arc::clone(&seen);
+        let mock_app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let capture = Arc::clone(&capture);
+                async move {
+                    let model = request["model"].clone();
+                    let streaming = request["stream"].as_bool() == Some(true);
+                    let turn = {
+                        let mut seen = capture.lock();
+                        seen.push(request);
+                        seen.len()
+                    };
+                    let text = format!("reply-{turn}");
+                    let response = serde_json::json!({
+                        "id": format!("resp_{turn}"),
+                        "object": "response",
+                        "status": "completed",
+                        "model": model,
+                        "output": [{
+                            "type": "message", "id": "msg", "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]
+                        }],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                    });
+                    if !streaming {
+                        return Json(response).into_response();
+                    }
+                    let delta =
+                        serde_json::json!({"type": "response.output_text.delta", "delta": text});
+                    let done =
+                        serde_json::json!({"type": "response.completed", "response": response});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind provider fixture");
+        let mock_addr = mock_listener.local_addr().expect("fixture address");
+        let mock_server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(mock_listener, mock_app).await.expect("fixture");
+        });
+
+        let tmp = tempfile::tempdir().expect("temporary gateway workspace");
+        let mut config = operator_chat_config(&tmp, |agent| {
+            agent.model_provider = "custom.litellm".into();
+        });
+        config.reliability.provider_retries = 0;
+        config.providers.models.custom.insert(
+            "litellm".to_string(),
+            zeroclaw_config::schema::CustomModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    api_key: Some("test-key".to_string()),
+                    uri: Some(format!("http://{mock_addr}/v1")),
+                    model: Some("openai/gpt-6-luna".to_string()),
+                    wire_api: Some(zeroclaw_config::schema::WireApi::Responses),
+                    native_tools: Some(true),
+                    ..Default::default()
+                },
+            },
+        );
+        let state = crate::api::tests::test_state(config);
+        let gateway_app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind gateway");
+        let gateway_addr = gateway_listener.local_addr().expect("gateway address");
+        let gateway_server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(gateway_listener, gateway_app)
+                .await
+                .expect("gateway");
+        });
+        let (mut client, _) = connect_async(format!("ws://{gateway_addr}/ws/chat?agent=web")) // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            .await
+            .expect("WebSocket upgrade");
+
+        // (model on the frame, model that must serve); None = refused.
+        // The first frame takes the handshake path, the rest the main loop.
+        let turns: [(serde_json::Value, Option<&str>); 7] = [
+            ("openai/gpt-6.2-sol".into(), Some("openai/gpt-6.2-sol")),
+            ("openai/gpt-6-luna".into(), Some("openai/gpt-6-luna")),
+            ("openai/gpt-6.3-astra".into(), Some("openai/gpt-6.3-astra")),
+            ("not a model".into(), None),
+            ("openai/gpt-6.2-sol".into(), Some("openai/gpt-6.2-sol")),
+            (serde_json::Value::Null, Some("openai/gpt-6-luna")),
+            (serde_json::Value::Null, Some("openai/gpt-6-luna")),
+        ];
+        let mut served = Vec::new();
+        for (n, (model, expected)) in turns.iter().enumerate() {
+            let mut frame =
+                serde_json::json!({"type": "message", "content": format!("question-{n}")});
+            if !model.is_null() {
+                frame["model"] = model.clone();
+            }
+            client
+                .send(ClientMessage::Text(frame.to_string().into()))
+                .await
+                .expect("chat message");
+            let end = loop {
+                let frame = next_text_frame(&mut client).await;
+                if frame["type"] == "done" || frame["type"] == "error" {
+                    break frame;
+                }
+            };
+            match expected {
+                Some(expected) => {
+                    assert_eq!(end["type"], "done", "turn {n}: {end}");
+                    assert_eq!(end["model"], *expected, "turn {n}");
+                    assert_eq!(end["last_serving_model"], *expected, "turn {n}");
+                    // Shown with `--nocapture`: one row per turn of the one session.
+                    println!(
+                        "session={} turn={n} requested={model} endpoint_model={} done_model={}",
+                        end["session_id"],
+                        seen.lock().last().expect("request")["model"],
+                        end["last_serving_model"],
+                    );
+                    served.push((n, *expected));
+                }
+                None => assert_eq!(end["code"], "INVALID_MODEL", "turn {n}: {end}"),
+            }
+        }
+
+        let seen = seen.lock();
+        let models: Vec<_> = seen.iter().filter_map(|r| r["model"].as_str()).collect();
+        let expected: Vec<_> = served.iter().map(|(_, model)| *model).collect();
+        assert_eq!(models, expected, "what the provider endpoint was asked for");
+        let last = seen.last().expect("last request")["input"].to_string();
+        for (i, (n, _)) in served.iter().enumerate() {
+            assert!(last.contains(&format!("question-{n}")), "lost question {n}");
+            if i + 1 < served.len() {
+                assert!(last.contains(&format!("reply-{}", i + 1)), "lost reply {i}");
+            }
+        }
+        assert!(
+            !last.contains("question-3"),
+            "a refused message must not enter history"
         );
 
         gateway_server.abort();

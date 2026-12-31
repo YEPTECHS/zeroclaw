@@ -1,3 +1,6 @@
+// YEPTECHS: the tool-call scope around each tool's execution (agent/tool_execution.rs) deepens the
+// future type the `Send` check walks; same limit as the binary (src/main.rs) and the gateway use.
+#![recursion_limit = "256"]
 #![allow(
     clippy::to_string_in_format_args,
     clippy::useless_format,

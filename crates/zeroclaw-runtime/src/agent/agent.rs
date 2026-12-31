@@ -601,6 +601,9 @@ pub struct Agent {
     /// True while the configured baseline may be replaced by automatic routing.
     /// Explicit session and in-turn selection set this false.
     automatic_model_routing: bool,
+    /// YEPTECHS (YEPAI-1761): set while a turn-selected model stands in for the
+    /// configured one; holds the `automatic_model_routing` value to restore.
+    turn_model_restores_routing: Option<bool>,
     /// The exact immutable route table used by `model_provider` for hint
     /// dispatch. It is replaced atomically with the provider on model switch.
     model_route_resolver: Arc<zeroclaw_providers::router::ModelRouteResolver>,
@@ -1455,6 +1458,7 @@ impl AgentBuilder {
             history_trim_generation: 0,
             classification_config: self.classification_config.unwrap_or_default(),
             automatic_model_routing: true,
+            turn_model_restores_routing: None,
             model_route_resolver,
             response_cache: self.response_cache,
             security_summary: self.security_summary,
@@ -2109,6 +2113,66 @@ impl Agent {
     /// Mark the current model/provider selection as an explicit runtime choice.
     pub fn disable_automatic_model_routing(&mut self) {
         self.automatic_model_routing = false;
+    }
+
+    /// YEPTECHS (YEPAI-1761): make `requested` the model of the next turn, on
+    /// the agent's own configured provider; `None` means the configured model.
+    ///
+    /// The history is untouched, so one conversation can change model between
+    /// turns. The choice never outlives the turn that named it: a turn that
+    /// names no model returns to the configured one. Nothing changes unless the
+    /// whole replacement was built, so on `Err` the agent is as it was, and the
+    /// caller must refuse the turn rather than run it on another model.
+    pub fn select_turn_model(&mut self, requested: Option<&str>) -> Result<()> {
+        if requested.is_none() && self.turn_model_restores_routing.is_none() {
+            return Ok(());
+        }
+        if requested == Some(self.model_name.as_str()) {
+            // Already the serving model; only pin it against automatic routing.
+            self.turn_model_restores_routing
+                .get_or_insert(self.automatic_model_routing);
+            self.automatic_model_routing = false;
+            return Ok(());
+        }
+        let config = self
+            .provider_switch_config
+            .as_ref()
+            .and_then(|cfg| cfg.config.clone())
+            .ok_or_else(|| anyhow::Error::msg("agent has no config to select a model from"))?;
+        let agent_cfg = config
+            .resolved_agent_config(&self.agent_alias)
+            .or_else(|| config.agent(&self.agent_alias).cloned())
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!("Agent `{}` is not configured", self.agent_alias))
+            })?;
+        let provider_ref = agent_cfg.model_provider.as_str();
+        let (provider, provider_name, model_name, route_resolver) =
+            match self.supplied_capabilities.as_ref() {
+                Some(supplied) => build_session_model_provider_with_capabilities(
+                    &supplied.capabilities,
+                    &config,
+                    &self.agent_alias,
+                    provider_ref,
+                    requested,
+                    supplied.principal.as_ref(),
+                )?,
+                None => build_session_model_provider(&config, provider_ref, requested)?,
+            };
+        let dispatcher = tool_dispatcher_for_provider(&agent_cfg, provider.as_ref(), &model_name);
+        self.model_provider = provider;
+        self.model_provider_name = provider_name;
+        self.model_name = model_name;
+        self.model_route_resolver = route_resolver;
+        if requested.is_some() {
+            self.turn_model_restores_routing
+                .get_or_insert(self.automatic_model_routing);
+            self.automatic_model_routing = false;
+        } else if let Some(routing) = self.turn_model_restores_routing.take() {
+            self.automatic_model_routing = routing;
+        }
+        // Last: it re-renders the system prompt, which names the model.
+        self.set_tool_dispatcher(dispatcher);
+        Ok(())
     }
 
     pub fn set_model_provider(&mut self, model_provider: Box<dyn ModelProvider>) {

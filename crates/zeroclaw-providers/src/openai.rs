@@ -1410,6 +1410,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             .apply_opencode_session_header(
                 self.http_client()
                     .post(&self.responses_url)
+                    .yep_turn_key()
                     .header("Authorization", format!("Bearer {credential}")),
             )
             .json(&req)
@@ -1480,6 +1481,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             .apply_opencode_session_header(
                 self.http_client()
                     .post(&self.responses_url)
+                    .yep_turn_key()
                     .header("Authorization", format!("Bearer {credential}")),
             )
             .json(&req)
@@ -1593,6 +1595,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
             let mut request_builder = client
                 .post(&responses_url)
+                .yep_turn_key()
                 .header("Authorization", format!("Bearer {credential}"))
                 .header("Accept", "text/event-stream");
             if let Some(session) = opencode_session.as_deref() {
@@ -1621,6 +1624,22 @@ impl ::zeroclaw_api::attribution::Attributable for OpenAiResponsesModelProvider 
     }
     fn alias(&self) -> &str {
         &self.alias
+    }
+}
+
+/// YEPTECHS (YEPAI-1631): each request of the Responses-wire provider
+/// (`OpenAiResponsesModelProvider`) names the running turn as LiteLLM spend-logs metadata,
+/// like the compatible provider does — the dev Maya runtime reaches LiteLLM through this
+/// wire, and without it the spend row (and the text charge made from it) could never name
+/// its turn. The native OpenAI chat-completions requests (`OpenAiModelProvider`) do not
+/// use it: the internal key is for LiteLLM only, never the vendor.
+trait YepTurnKey {
+    fn yep_turn_key(self) -> Self;
+}
+
+impl YepTurnKey for reqwest::RequestBuilder {
+    fn yep_turn_key(self) -> Self {
+        crate::compatible::with_turn_key(self)
     }
 }
 

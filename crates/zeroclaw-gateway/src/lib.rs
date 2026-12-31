@@ -1,3 +1,7 @@
+// YEPTECHS: the turn-key scope around `process_chat_message` (ws.rs) deepens the future type the
+// `Send` check walks; same limit as the binary (src/main.rs) and zeroclaw-channels use.
+#![recursion_limit = "256"]
+
 #[cfg(feature = "a2a")]
 pub mod a2a;
 pub mod acp;

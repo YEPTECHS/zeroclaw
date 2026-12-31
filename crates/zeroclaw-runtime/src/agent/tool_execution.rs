@@ -504,9 +504,14 @@ async fn execute_one_tool_with_provenance(
     // Boxed so the tool future lives on the heap. Held inline, the scoped
     // future made the turn future large enough to overflow a 2 MiB test
     // thread stack (cron_uses_memory_free_8695).
+    // YEPTECHS (YEPAI-1631): the tool runs as this call — the same id its ToolCall/ToolResult
+    // events carry — so its MCP requests name the call (see zeroclaw_spawn::tool_call).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(context.run(tool.execute_with_context(call_arguments.clone(), &context))),
+        Box::pin(zeroclaw_spawn::tool_call::scope(
+            zeroclaw_spawn::tool_call::sanitize(&event_call_id),
+            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+        )),
     )
     .instrument(tool_span.clone());
     let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
